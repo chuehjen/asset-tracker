@@ -1,6 +1,7 @@
 name = "notion-asset-proxy"
 main = "worker.js"
 compatibility_date = "2026-05-31"
+# Production is protected by Worker-wide Cloudflare Access. Never enable previews.
 workers_dev = true
 preview_urls = false
 keep_vars = true

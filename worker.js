@@ -1,3 +1,5 @@
+import ledger from "./ledger.html";
+import { authorize, sameOriginMutation, privateHeaders } from "./auth.js";
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
@@ -114,23 +116,6 @@ __name(localAssetAnalysis, "localAssetAnalysis");
 __name2(localAssetAnalysis, "localAssetAnalysis");
 __name22(localAssetAnalysis, "localAssetAnalysis");
 var OPENROUTER_MODEL = "google/gemma-4-26b-a4b-it:free";
-async function authorized(request, password) {
-  if (!password) return false;
-  const supplied = new TextEncoder().encode(request.headers.get("X-App-Key") || "");
-  const correct = new TextEncoder().encode(password);
-  const [suppliedHash, correctHash] = await Promise.all([
-    crypto.subtle.digest("SHA-256", supplied),
-    crypto.subtle.digest("SHA-256", correct)
-  ]);
-  const a = new Uint8Array(suppliedHash);
-  const b = new Uint8Array(correctHash);
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-function unauthorized() {
-  return json({ error: "修改需要密码" }, 401);
-}
 async function callOpenRouter(apiKey, prompt, signal) {
   const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
@@ -151,29 +136,22 @@ __name(callOpenRouter, "callOpenRouter");
 __name2(callOpenRouter, "callOpenRouter");
 __name22(callOpenRouter, "callOpenRouter");
 var worker_source_default = {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
-    const origin = request.headers.get("Origin");
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: { ...cors(), "Allow": "GET, POST, PATCH, DELETE, OPTIONS" } });
+    const access = await authorize(request, env, ctx);
+    if (access.status !== 200) return json({ error: "Access denied" }, access.status);
+    if (request.method === "GET" && (path === "/" || path === "/ledger.html")) {
+      return new Response(ledger, { headers: { ...privateHeaders("text/html; charset=utf-8"),
+        "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" } });
     }
-    if (origin && origin !== "https://chuehjen.github.io") return json({ error: "Forbidden" }, 403);
-    const isPublicRead = request.method === "GET" && (path === "/snapshots" || path === "/rates");
-    if (!isPublicRead) {
-      const password = env.APP_KEY || env.ASSET_AUTH_PASSWORD;
-      if (!password) return json({ error: "修改密码未配置" }, 503);
-      if (!await authorized(request, password)) return unauthorized();
-    }
+    if (path === "/session" && request.method === "GET") return json({ expiresAt: access.expiresAt });
     const NOTION_TOKEN = env.NOTION_TOKEN;
     const DB_ID = env.DB_ID;
     const OPENROUTER_API_KEY = env.OPENROUTER_API_KEY;
     if (["POST", "PATCH", "DELETE"].includes(request.method)) {
-      const fetchSite = request.headers.get("Sec-Fetch-Site");
-      if (fetchSite === "cross-site" && origin !== "https://chuehjen.github.io") {
-        return json({ error: "Forbidden" }, 403);
-      }
-      if (!request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json") && request.method !== "DELETE") {
+      if (!sameOriginMutation(request)) return json({ error: "Forbidden" }, 403);
+      if (request.method !== "DELETE" && !request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
         return json({ error: "Content-Type must be application/json" }, 415);
       }
     }
@@ -185,7 +163,7 @@ var worker_source_default = {
           body: JSON.stringify({})
         });
         const data = JSON.parse(await resp.text());
-        if (!data.results) return json({ error: data }, 500);
+        if (!resp.ok || !Array.isArray(data.results)) return json({ error: "Upstream request failed" }, 502);
         const snapshots = data.results.map(pageToSnapshot);
         snapshots.sort((a, b) => a.year * 100 + a.month - (b.year * 100 + b.month));
         return json(snapshots);
@@ -198,6 +176,7 @@ var worker_source_default = {
           body: JSON.stringify({ parent: { database_id: DB_ID }, properties: snapshotToProps(body) })
         });
         const data = JSON.parse(await resp.text());
+        if (!resp.ok || !data.id || !data.properties) return json({ error: "Upstream request failed" }, 502);
         return json(pageToSnapshot(data));
       }
       if (path.startsWith("/snapshots/") && request.method === "PATCH") {
@@ -209,6 +188,7 @@ var worker_source_default = {
           body: JSON.stringify({ properties: snapshotToProps(body) })
         });
         const data = JSON.parse(await resp.text());
+        if (!resp.ok || !data.id || !data.properties) return json({ error: "Upstream request failed" }, 502);
         return json(pageToSnapshot(data));
       }
       if (path.startsWith("/snapshots/") && request.method === "DELETE") {
@@ -219,7 +199,7 @@ var worker_source_default = {
           body: JSON.stringify({ in_trash: true })
         });
         const data = JSON.parse(await resp.text());
-        if (!resp.ok) return json({ error: data }, resp.status);
+        if (!resp.ok) return json({ error: "Upstream request failed" }, 502);
         return json({ ok: true, id: data.id, in_trash: data.in_trash });
       }
       if (path === "/rates" && request.method === "GET") {
@@ -271,7 +251,7 @@ ${text}`;
           const parsed = JSON.parse(text2.replace(/```json|```/g, "").trim());
           return json(parsed);
         } catch (e) {
-          return json({ error: "\u89E3\u6790\u5931\u8D25", status: resp.status, upstream: data.error || data, raw: text2 }, 500);
+          return json({ error: "AI request failed" }, 502);
         }
       }
       if (path === "/analyze" && request.method === "POST") {
@@ -314,21 +294,14 @@ ${prev ? `\u4E0A\u6708\u603B\u8D44\u4EA7\uFF1A${money(prev.total)}\uFF0C\u672C\u
           clearTimeout(timeout);
         }
       }
-      return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+      return json({ error: "Not found" }, 404);
     } catch (e) {
-      return json({ error: e.message }, 500);
+      return json({ error: "Request failed" }, 500);
     }
   }
 };
-function cors() {
-  return {
-    "Access-Control-Allow-Origin": "https://chuehjen.github.io",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-App-Key"
-  };
-}
 function json(data, status = 200) {
-  return new Response(JSON.stringify(data), { status, headers: { ...cors(), "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+  return new Response(JSON.stringify(data), { status, headers: privateHeaders("application/json; charset=utf-8") });
 }
 __name(json, "json");
 __name2(json, "json");
@@ -357,4 +330,4 @@ __name22(snapshotToProps, "snapshotToProps");
 export {
   worker_source_default as default
 };
-//# sourceMappingURL=worker-current.js.map
+
